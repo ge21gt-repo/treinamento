@@ -14,7 +14,7 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -484,6 +484,32 @@ async def excluir_unidade(
 # --- Aulas Síncronas ---
 
 
+def _fim_efetivo(aula: AulaSincrona) -> datetime | None:
+    """Fim da aula: data_hora_fim; senao inicio + duracao; senao None (#132)."""
+    if aula.data_hora_fim is not None:
+        return aula.data_hora_fim
+    if aula.duracao_minutos:
+        return aula.data_hora + timedelta(minutes=aula.duracao_minutos)
+    return None
+
+
+def _status_aula(aula: AulaSincrona, agora: datetime | None = None) -> str:
+    """Status resolvido na leitura (#132).
+
+    `cancelada` e decisao manual e sempre manda; o resto e calculado pelo
+    horario. Nao grava no banco: a linha continua com o status salvo.
+    """
+    if aula.status == "cancelada":
+        return "cancelada"
+    agora = agora or datetime.now(timezone.utc)
+    if agora < aula.data_hora:
+        return "agendada"
+    fim = _fim_efetivo(aula)
+    if fim is not None and agora > fim:
+        return "concluida"
+    return "em_andamento"
+
+
 async def _aula_read_para(
     db: AsyncSession,
     aula: AulaSincrona,
@@ -492,7 +518,10 @@ async def _aula_read_para(
     """Monta AulaSincronaRead expondo codigo_acesso apenas para quem pode editar a aula (issue 25)."""
     pode_editar = await _user_has_permission(db, usuario_id, Permissoes.CURSO_AULA_EDITAR)
     return AulaSincronaRead(
-        **AulaSincronaRead.model_validate(aula).model_dump(exclude={"exige_codigo", "codigo_acesso"}),
+        **AulaSincronaRead.model_validate(aula).model_dump(
+            exclude={"exige_codigo", "codigo_acesso", "status"}
+        ),
+        status=_status_aula(aula),
         exige_codigo=bool(aula.codigo_acesso),
         codigo_acesso=aula.codigo_acesso if pode_editar else None,
     )
@@ -568,24 +597,36 @@ async def criar_aula(
 
 @router.get("/aulas/proximas", response_model=list[AulaSincronaRead])
 async def aulas_proximas(
+    passadas: bool = Query(False, description="Somente aulas ja encerradas (issue #132)"),
+    limit: int = Query(20, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
-    from datetime import datetime, timezone
+    """Aulas dos cursos do usuario (#132).
 
+    - sem `passadas`: as que ainda **nao terminaram** (inclui a que esta rolando;
+      antes a de hoje sumia quando o horario passava);
+    - `passadas=true`: so as encerradas, da mais recente para a mais antiga,
+      sem as canceladas;
+    - `status` vem calculado na leitura (`_status_aula`).
+    """
+    agora = datetime.now(timezone.utc)
     inscricoes = select(Inscricao.curso_id).where(Inscricao.usuario_id == current_user.id)
-    result = await db.execute(
-        select(AulaSincrona)
-        .where(
-            AulaSincrona.data_hora >= datetime.now(timezone.utc),
-            AulaSincrona.curso_id.in_(inscricoes),
-        )
-        .order_by(AulaSincrona.data_hora)
-        .limit(20)
+    # Fim efetivo: data_hora_fim; senao inicio + duracao; senao o proprio inicio.
+    fim_efetivo = func.coalesce(
+        AulaSincrona.data_hora_fim,
+        AulaSincrona.data_hora + AulaSincrona.duracao_minutos * text("interval '1 minute'"),
+        AulaSincrona.data_hora,
     )
+    query = select(AulaSincrona).where(AulaSincrona.curso_id.in_(inscricoes))
+    if passadas:
+        query = query.where(fim_efetivo < agora, AulaSincrona.status != "cancelada")
+        query = query.order_by(AulaSincrona.data_hora.desc())
+    else:
+        query = query.where(fim_efetivo >= agora).order_by(AulaSincrona.data_hora)
+    result = await db.execute(query.limit(limit))
     aulas = result.scalars().all()
     return [await _aula_read_para(db, a, current_user.id) for a in aulas]
-
 
 @router.patch("/aulas/{aula_id}", response_model=AulaSincronaRead)
 async def atualizar_aula(
@@ -626,10 +667,70 @@ async def excluir_aula(
 # --- Chat SSE ---
 
 
+def _serializar_mensagem(msg) -> dict:
+    return {
+        "id": msg.id,
+        "usuario_id": str(msg.usuario_id),
+        "texto": msg.texto,
+        "criado_em": msg.criado_em.isoformat(),
+    }
+
+
+def _last_id_inicial(request: Request, desde_id: int) -> int:
+    """Ponto de partida do stream: `desde_id` e, se vier, o Last-Event-ID do SSE."""
+    last_id = desde_id
+    header_id = request.headers.get("last-event-id")
+    if header_id:
+        try:
+            last_id = max(last_id, int(header_id))
+        except ValueError:
+            pass
+    return last_id
+
+
+async def _stream_eventos(db: AsyncSession, curso_id: int, last_id: int, ultimas: int, request: Request):
+    """Gerador do SSE (issue #110).
+
+    O primeiro envio traz so as `ultimas` mensagens mais recentes; o laco
+    seguinte continua por `id > last_id`, com `id:` em cada evento para o SSE
+    reconectar sozinho via Last-Event-ID.
+    """
+    import asyncio
+
+    if ultimas > 0:
+        result = await db.execute(
+            select(MensagemCurso)
+            .where(MensagemCurso.curso_id == curso_id, MensagemCurso.id > last_id)
+            .order_by(MensagemCurso.criado_em.desc(), MensagemCurso.id.desc())
+            .limit(ultimas)
+        )
+        primeiras = list(result.scalars().all())
+        primeiras.reverse()
+        for msg in primeiras:
+            last_id = msg.id
+            yield f"id: {msg.id}\ndata: {json.dumps(_serializar_mensagem(msg))}\n\n"
+
+    while True:
+        if await request.is_disconnected():
+            break
+        result = await db.execute(
+            select(MensagemCurso)
+            .where(MensagemCurso.curso_id == curso_id, MensagemCurso.id > last_id)
+            .order_by(MensagemCurso.criado_em, MensagemCurso.id)
+        )
+        novas = result.scalars().all()
+        for msg in novas:
+            last_id = msg.id
+            yield f"id: {msg.id}\ndata: {json.dumps(_serializar_mensagem(msg))}\n\n"
+        await asyncio.sleep(1)
+
+
 @router.get("/{curso_id}/chat/stream")
 async def stream_chat(
     curso_id: int,
     request: Request,
+    desde_id: int = Query(0, ge=0, description="So mensagens com id maior que este (issue #110)"),
+    ultimas: int = Query(50, ge=0, le=200, description="Historico inicial: N mais recentes (0 = nenhum)"),
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
@@ -638,34 +739,11 @@ async def stream_chat(
 
     from fastapi.responses import StreamingResponse
 
-    last_id = 0
-
-    async def event_generator():
-        nonlocal last_id
-        while True:
-            if await request.is_disconnected():
-                break
-            result = await db.execute(
-                select(MensagemCurso)
-                .where(MensagemCurso.curso_id == curso_id, MensagemCurso.id > last_id)
-                .order_by(MensagemCurso.criado_em)
-            )
-            novas = result.scalars().all()
-            for msg in novas:
-                last_id = msg.id
-                data = {
-                    "id": msg.id,
-                    "usuario_id": str(msg.usuario_id),
-                    "texto": msg.texto,
-                    "criado_em": msg.criado_em.isoformat(),
-                }
-                yield f"data: {json.dumps(data)}\n\n"
-            import asyncio
-
-            await asyncio.sleep(1)
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
-
+    last_id = _last_id_inicial(request, desde_id)
+    return StreamingResponse(
+        _stream_eventos(db, curso_id, last_id, ultimas, request),
+        media_type="text/event-stream",
+    )
 
 # --- Chat ---
 
@@ -1016,6 +1094,10 @@ async def consumo_curso(
                             "titulo": c.titulo,
                             "disponivel": c.disponivel,
                             "url_arquivo": resolve_file_url(c.url_arquivo) if c.disponivel else None,
+                            # Issue #133: a capa precisa ser repetida aqui (a rota
+                            # monta o dicionario a mao, nao usa o ConteudoRead).
+                            "capa_url": c.capa_url,
+                            "capa_acesso": resolve_file_url(c.capa_url) if (c.capa_url and c.disponivel) else None,
                         }
                         for c in cts
                     ],
