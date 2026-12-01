@@ -74,6 +74,20 @@ async def test_substituir_capa_troca_a_url(client):
     assert primeira.json()["capa_url"] != segunda.json()["capa_url"]
 
 
+async def test_patch_nao_altera_a_capa(client):
+    """`capa_url` saiu do ConteudoUpdate: PATCH nao troca a capa."""
+    conteudo_id = await _conteudo(client)
+
+    r = await client.patch(
+        f"/api/v1/conteudos/{conteudo_id}", json={"capa_url": "https://invasor/x.png"}
+    )
+    assert r.status_code == status.HTTP_200_OK, r.text
+    assert r.json()["capa_url"] is None
+
+    r = await client.get(f"/api/v1/conteudos/{conteudo_id}")
+    assert r.json()["capa_url"] is None
+
+
 async def test_remove_capa(client):
     conteudo_id = await _conteudo(client)
     await client.post(f"/api/v1/conteudos/{conteudo_id}/capa", files={"arquivo": _PNG})

@@ -697,7 +697,10 @@ async def _stream_eventos(db: AsyncSession, curso_id: int, last_id: int, ultimas
     """
     import asyncio
 
-    if ultimas > 0:
+    # Issue #110 (ajuste): em reconexao (last_id > 0) o `ultimas` NAO pode ser
+    # aplicado, senao as mensagens do meio somem quando a pessoa perdeu mais de
+    # N mensagens. O primeiro carregamento (last_id == 0) continua limitado.
+    if ultimas > 0 and last_id == 0:
         result = await db.execute(
             select(MensagemCurso)
             .where(MensagemCurso.curso_id == curso_id, MensagemCurso.id > last_id)
@@ -707,6 +710,17 @@ async def _stream_eventos(db: AsyncSession, curso_id: int, last_id: int, ultimas
         primeiras = list(result.scalars().all())
         primeiras.reverse()
         for msg in primeiras:
+            last_id = msg.id
+            yield f"id: {msg.id}\ndata: {json.dumps(_serializar_mensagem(msg))}\n\n"
+    elif last_id > 0:
+        # Reconexao: manda tudo o que faltou de uma vez (sem `ultimas`), em
+        # ordem, antes de entrar no laco de novidades.
+        result = await db.execute(
+            select(MensagemCurso)
+            .where(MensagemCurso.curso_id == curso_id, MensagemCurso.id > last_id)
+            .order_by(MensagemCurso.criado_em, MensagemCurso.id)
+        )
+        for msg in result.scalars().all():
             last_id = msg.id
             yield f"id: {msg.id}\ndata: {json.dumps(_serializar_mensagem(msg))}\n\n"
 

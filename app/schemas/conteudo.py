@@ -35,8 +35,8 @@ class ConteudoUpdate(BaseModel):
     # UPDATE na mao - o instrutor que trocava um arquivo perdido nao tinha como
     # limpar o aviso de "Arquivo indisponivel".
     disponivel: bool | None = None
-    # Issue #133: capa por arquivo (POST/DELETE /conteudos/{id}/capa).
-    capa_url: str | None = None
+    # A capa NAO entra aqui (issue #133): ela so muda pelo POST/DELETE
+    # /conteudos/{id}/capa, que validam video/tipo/tamanho e apagam a anterior.
 
 
 class ConteudoRead(ConteudoBase):
