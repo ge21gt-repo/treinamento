@@ -15,6 +15,7 @@ from fastapi import (
     status,
 )
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -35,6 +36,12 @@ from app.models.curso import (
 )
 from app.models.usuario import Perfil, Usuario, UsuarioPerfil
 from app.schemas.curso import (
+    AtribuicaoCreate,
+    AtribuicaoRead,
+    AtribuicaoRecusado,
+    AtribuicaoCreate,
+    AtribuicaoRead,
+    AtribuicaoRecusado,
     AcessarAulaRequest,
     AcessarAulaResponse,
     AulaSincronaCreate,
@@ -978,6 +985,107 @@ async def cancelar_inscricao(
         db, "inscricoes", inscricao_id, "excluir",
         dados_anteriores=dados_antes, usuario_id=current_user.id, request=request,
     )
+
+
+@router.post("/{curso_id}/atribuicoes", response_model=AtribuicaoRead)
+async def atribuir_curso(
+    curso_id: int,
+    payload: AtribuicaoCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(require_permissao(Permissoes.CURSO_INSCREVER_OUTROS)),
+):
+    """Atribui o curso a uma lista de usuarios (issue #111 / #136).
+
+    Idempotente: quem ja esta inscrito volta em `ja_inscritos`; um recusado
+    nao aborta o lote. Exige apenas `curso:inscrever_outros`, para o gestor
+    passar sem depender de `curso:inscrever`.
+    """
+    curso = await db.get(Curso, curso_id)
+    if not curso:
+        raise HTTPException(status_code=404, detail="Curso nao encontrado")
+
+    ids = payload.usuario_ids
+    resultado = AtribuicaoRead()
+
+    usuarios = {
+        u.id: u
+        for u in (await db.execute(select(Usuario).where(Usuario.id.in_(ids)))).scalars()
+    }
+    inscritos_ids = set(
+        (
+            await db.execute(
+                select(Inscricao.usuario_id).where(
+                    Inscricao.curso_id == curso_id, Inscricao.usuario_id.in_(ids)
+                )
+            )
+        ).scalars()
+    )
+
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    for uid in ids:
+        user = usuarios.get(uid)
+        if not user:
+            resultado.recusados.append(
+                AtribuicaoRecusado(usuario_id=uid, motivo="usuario_nao_encontrado")
+            )
+            continue
+        if not user.ativo:
+            resultado.recusados.append(
+                AtribuicaoRecusado(usuario_id=uid, motivo="usuario_inativo")
+            )
+            continue
+        if uid in inscritos_ids:
+            resultado.ja_inscritos.append(uid)
+            continue
+        if curso.pre_requisito_curso_id:
+            concluiu = await db.scalar(
+                select(func.count(Inscricao.id)).where(
+                    Inscricao.curso_id == curso.pre_requisito_curso_id,
+                    Inscricao.usuario_id == uid,
+                    Inscricao.status == "concluido",
+                )
+            )
+            if not concluiu:
+                resultado.recusados.append(
+                    AtribuicaoRecusado(usuario_id=uid, motivo="pre_requisito_pendente")
+                )
+                continue
+        try:
+            stmt = (
+                pg_insert(Inscricao)
+                .values(usuario_id=uid, curso_id=curso_id)
+                .on_conflict_do_nothing()
+            )
+            res = await db.execute(stmt)
+            if res.rowcount:
+                resultado.inscritos.append(uid)
+            else:
+                resultado.ja_inscritos.append(uid)
+        except IntegrityError:
+            resultado.ja_inscritos.append(uid)
+
+    await db.commit()
+
+    from app.services.auditoria import _serializar, registrar_auditoria
+
+    for uid in resultado.inscritos:
+        inscricao = (
+            await db.execute(
+                select(Inscricao).where(
+                    Inscricao.curso_id == curso_id, Inscricao.usuario_id == uid
+                )
+            )
+        ).scalar_one()
+        await registrar_auditoria(
+            db, tabela="inscricoes", registro_id=inscricao.id, acao="criar",
+            dados_novos=_serializar(inscricao), usuario_id=current_user.id, request=request,
+        )
+    if resultado.inscritos:
+        await db.commit()
+
+    return resultado
 
 
 # --- Progresso ---
