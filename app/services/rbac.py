@@ -400,6 +400,10 @@ PERFIL_PERMISSOES = {
         Permissoes.DASHBOARD_GRAFICOS,
         Permissoes.DASHBOARD_RELATORIOS,
         Permissoes.CURSO_VER_INSCRICOES,
+        # Issue #112 (#137): o gestor inscreve e cancela inscricao de outra
+        # pessoa pela rota antiga; sem `curso:inscrever` a dependencia da rota
+        # negava antes de olhar `inscrever_outros`.
+        Permissoes.CURSO_INSCREVER,
         Permissoes.CURSO_INSCREVER_OUTROS,
         Permissoes.RELATORIO_VISUALIZAR,
         Permissoes.DASHBOARD_VISUALIZAR,

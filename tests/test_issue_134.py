@@ -94,6 +94,16 @@ async def test_last_event_id_tem_precedencia(client):
     assert _ids(chunks) == ids[4:], chunks
 
 
+async def test_desde_id_ignora_o_ultimas(client):
+    """Reconexao com desde_id precisa trazer TUDO o que faltou, nao so N."""
+    curso_id = await _curso(client)
+    ids = await _mensagens(client, curso_id, 5)
+
+    chunks = await _stream(curso_id, ids[0], 2)
+
+    assert _ids(chunks) == ids[1:], chunks
+
+
 async def test_ultimas_zero_nao_reenvia_historico(client):
     curso_id = await _curso(client)
     await _mensagens(client, curso_id, 3)
