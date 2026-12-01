@@ -1105,6 +1105,7 @@ async def consumo_curso(
                         {
                             "id": c.id,
                             "tipo_midia": c.tipo_midia,
+                            "mime_type": c.mime_type,
                             "titulo": c.titulo,
                             "disponivel": c.disponivel,
                             "url_arquivo": resolve_file_url(c.url_arquivo) if c.disponivel else None,
