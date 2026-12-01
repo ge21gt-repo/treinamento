@@ -146,27 +146,3 @@ class EntregaAtividadeCorrigir(BaseModel):
         if not v or not v.strip():
             raise ValueError("feedback e obrigatorio")
         return v
-
-
-# --- Chunked Upload ---
-
-
-class IniciarUploadChunkedRequest(BaseModel):
-    filename: str
-    folder: str
-    total_chunks: int
-
-
-class IniciarUploadChunkedResponse(BaseModel):
-    upload_id: str
-    filename: str
-    folder: str
-    total_chunks: int
-
-
-class UploadChunkedStatusResponse(BaseModel):
-    upload_id: str
-    total_chunks: int
-    received_chunks: list[int]
-    missing_chunks: list[int]
-    complete: bool
