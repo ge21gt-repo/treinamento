@@ -79,6 +79,8 @@ class MaterialComplementarBase(BaseModel):
     titulo: str
     tipo: str
     url_arquivo: str
+    # Issue #115/#140: o upload de material devolve o MIME canonico gravado.
+    mime_type: str | None = None
 
 
 class MaterialComplementarCreate(MaterialComplementarBase):
