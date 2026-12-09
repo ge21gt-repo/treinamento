@@ -10,16 +10,23 @@ logger = logging.getLogger(__name__)
 
 UPLOAD_DIR = Path("./uploads")
 ALLOWED_MIME_TYPES: dict[str, list[str]] = {
-    "video": ["video/mp4", "video/webm", "video/x-msvideo"],
+    "video": ["video/mp4", "video/webm", "video/x-msvideo", "video/quicktime"],
     "pdf": ["application/pdf"],
-    "audio": ["audio/mpeg", "audio/wav", "audio/ogg"],
-    "image": ["image/jpeg", "image/png", "image/webp"],
+    "audio": ["audio/mpeg", "audio/wav", "audio/ogg", "audio/mp4", "audio/flac"],
+    "image": ["image/jpeg", "image/png", "image/webp", "image/gif"],
     "scorm": ["application/zip"],
     "document": [
         "application/msword",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "application/vnd.ms-excel",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.oasis.opendocument.spreadsheet",
+        "application/vnd.oasis.opendocument.presentation",
+        "text/plain",
+        "text/csv",
     ],
 }
 FLAT_ALLOWED = {mime for group in ALLOWED_MIME_TYPES.values() for mime in group}
@@ -32,6 +39,12 @@ MIME_ALIASES: dict[str, str] = {
     "application/x-pdf": "application/pdf",
     "application/acrobat": "application/pdf",
     "application/vnd.pdf": "application/pdf",
+    # Issue #115/#140
+    "application/csv": "text/csv",
+    "text/x-csv": "text/csv",
+    "audio/x-m4a": "audio/mp4",
+    "audio/m4a": "audio/mp4",
+    "audio/x-flac": "audio/flac",
 }
 
 # Issue #92: quando o Content-Type vem vazio ou generico
@@ -46,6 +59,17 @@ EXT_TO_MIME: dict[str, str] = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".xls": "application/vnd.ms-excel",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+    ".odp": "application/vnd.oasis.opendocument.presentation",
+    ".txt": "text/plain",
+    ".csv": "text/csv",
+    ".mov": "video/quicktime",
+    ".gif": "image/gif",
+    ".m4a": "audio/mp4",
+    ".flac": "audio/flac",
 }
 
 
@@ -93,13 +117,12 @@ async def _upload_s3(file: UploadFile, folder: str, content_type: str | None = N
         region_name=settings.S3_REGION,
     )
     async with session.client("s3", endpoint_url=settings.S3_ENDPOINT or None) as s3:
+        extra = {"ContentType": content_type or file.content_type}
+        # Issue #115/#140: texto nao pode renderizar como pagina no navegador.
+        if (content_type or "").startswith("text/"):
+            extra["ContentDisposition"] = "attachment"
         # Stream in chunks to avoid loading entire file in memory
-        await s3.upload_fileobj(
-            file.file,
-            settings.S3_BUCKET,
-            key,
-            ExtraArgs={"ContentType": content_type or file.content_type},
-        )
+        await s3.upload_fileobj(file.file, settings.S3_BUCKET, key, ExtraArgs=extra)
     endpoint = settings.S3_ENDPOINT or f"https://{settings.S3_BUCKET}.s3.{settings.S3_REGION}.amazonaws.com"
     return f"{endpoint}/{key}"
 
@@ -235,6 +258,9 @@ def _get_s3_client():
     return _s3_client
 
 
+_TEXT_MIME_TYPES = {"text/plain", "text/csv"}
+
+
 def resolve_file_url(stored_url: str, expires_in: int = 3600) -> str:
     """Converte URL armazenada (S3 direta) em URL assinada (presigned).
     Para storage local, retorna a URL original.
@@ -246,9 +272,16 @@ def resolve_file_url(stored_url: str, expires_in: int = 3600) -> str:
     try:
         bucket, key = _parse_s3_url(stored_url)
         client = _get_s3_client()
+        params = {"Bucket": bucket, "Key": key}
+        # Issue #115/#140: a URL assinada forca o tipo e o download de texto
+        # (nosniff nao e configuravel via presign).
+        mime = EXT_TO_MIME.get(Path(key).suffix.lower())
+        if mime in _TEXT_MIME_TYPES:
+            params["ResponseContentType"] = f"{mime}; charset=utf-8"
+            params["ResponseContentDisposition"] = "attachment"
         return client.generate_presigned_url(
             "get_object",
-            Params={"Bucket": bucket, "Key": key},
+            Params=params,
             ExpiresIn=expires_in,
         )
     except Exception as e:
