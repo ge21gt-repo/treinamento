@@ -67,6 +67,7 @@ class CursoBase(BaseModel):
     carga_horaria: int | None = None
     pre_requisito_curso_id: int | None = None
     publicado: bool = False
+    obrigatorio: bool = False
     instrutor_id: uuid.UUID | None = None
 
 
@@ -82,6 +83,7 @@ class CursoUpdate(BaseModel):
     ordem: int | None = None
     carga_horaria: int | None = None
     publicado: bool | None = None
+    obrigatorio: bool | None = None
     instrutor_id: uuid.UUID | None = None
 
 
@@ -466,3 +468,30 @@ class MensagemAulaRead(BaseModel):
     criado_em: datetime
 
     model_config = {"from_attributes": True}
+
+class AtribuicaoCreate(BaseModel):
+    """Atribui um curso a um conjunto de usuarios (issue #111 / #136)."""
+
+    usuario_ids: list[uuid.UUID]
+
+    @field_validator("usuario_ids")
+    @classmethod
+    def validar_usuario_ids(cls, v: list[uuid.UUID]) -> list[uuid.UUID]:
+        unicos = list(dict.fromkeys(v))
+        if not unicos:
+            raise ValueError("usuario_ids nao pode ser vazio")
+        if len(unicos) > 200:
+            raise ValueError("usuario_ids aceita no maximo 200 usuarios por chamada")
+        return unicos
+
+
+class AtribuicaoRecusado(BaseModel):
+    usuario_id: uuid.UUID
+    motivo: str
+
+
+class AtribuicaoRead(BaseModel):
+    inscritos: list[uuid.UUID] = []
+    ja_inscritos: list[uuid.UUID] = []
+    recusados: list[AtribuicaoRecusado] = []
+

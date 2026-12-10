@@ -15,6 +15,7 @@ from fastapi import (
     status,
 )
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -35,6 +36,12 @@ from app.models.curso import (
 )
 from app.models.usuario import Perfil, Usuario, UsuarioPerfil
 from app.schemas.curso import (
+    AtribuicaoCreate,
+    AtribuicaoRead,
+    AtribuicaoRecusado,
+    AtribuicaoCreate,
+    AtribuicaoRead,
+    AtribuicaoRecusado,
     AcessarAulaRequest,
     AcessarAulaResponse,
     AulaSincronaCreate,
@@ -697,7 +704,10 @@ async def _stream_eventos(db: AsyncSession, curso_id: int, last_id: int, ultimas
     """
     import asyncio
 
-    if ultimas > 0:
+    # Issue #110 (ajuste): em reconexao (last_id > 0) o `ultimas` NAO pode ser
+    # aplicado, senao as mensagens do meio somem quando a pessoa perdeu mais de
+    # N mensagens. O primeiro carregamento (last_id == 0) continua limitado.
+    if ultimas > 0 and last_id == 0:
         result = await db.execute(
             select(MensagemCurso)
             .where(MensagemCurso.curso_id == curso_id, MensagemCurso.id > last_id)
@@ -707,6 +717,17 @@ async def _stream_eventos(db: AsyncSession, curso_id: int, last_id: int, ultimas
         primeiras = list(result.scalars().all())
         primeiras.reverse()
         for msg in primeiras:
+            last_id = msg.id
+            yield f"id: {msg.id}\ndata: {json.dumps(_serializar_mensagem(msg))}\n\n"
+    elif last_id > 0:
+        # Reconexao: manda tudo o que faltou de uma vez (sem `ultimas`), em
+        # ordem, antes de entrar no laco de novidades.
+        result = await db.execute(
+            select(MensagemCurso)
+            .where(MensagemCurso.curso_id == curso_id, MensagemCurso.id > last_id)
+            .order_by(MensagemCurso.criado_em, MensagemCurso.id)
+        )
+        for msg in result.scalars().all():
             last_id = msg.id
             yield f"id: {msg.id}\ndata: {json.dumps(_serializar_mensagem(msg))}\n\n"
 
@@ -966,6 +987,107 @@ async def cancelar_inscricao(
     )
 
 
+@router.post("/{curso_id}/atribuicoes", response_model=AtribuicaoRead)
+async def atribuir_curso(
+    curso_id: int,
+    payload: AtribuicaoCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(require_permissao(Permissoes.CURSO_INSCREVER_OUTROS)),
+):
+    """Atribui o curso a uma lista de usuarios (issue #111 / #136).
+
+    Idempotente: quem ja esta inscrito volta em `ja_inscritos`; um recusado
+    nao aborta o lote. Exige apenas `curso:inscrever_outros`, para o gestor
+    passar sem depender de `curso:inscrever`.
+    """
+    curso = await db.get(Curso, curso_id)
+    if not curso:
+        raise HTTPException(status_code=404, detail="Curso nao encontrado")
+
+    ids = payload.usuario_ids
+    resultado = AtribuicaoRead()
+
+    usuarios = {
+        u.id: u
+        for u in (await db.execute(select(Usuario).where(Usuario.id.in_(ids)))).scalars()
+    }
+    inscritos_ids = set(
+        (
+            await db.execute(
+                select(Inscricao.usuario_id).where(
+                    Inscricao.curso_id == curso_id, Inscricao.usuario_id.in_(ids)
+                )
+            )
+        ).scalars()
+    )
+
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    for uid in ids:
+        user = usuarios.get(uid)
+        if not user:
+            resultado.recusados.append(
+                AtribuicaoRecusado(usuario_id=uid, motivo="usuario_nao_encontrado")
+            )
+            continue
+        if not user.ativo:
+            resultado.recusados.append(
+                AtribuicaoRecusado(usuario_id=uid, motivo="usuario_inativo")
+            )
+            continue
+        if uid in inscritos_ids:
+            resultado.ja_inscritos.append(uid)
+            continue
+        if curso.pre_requisito_curso_id:
+            concluiu = await db.scalar(
+                select(func.count(Inscricao.id)).where(
+                    Inscricao.curso_id == curso.pre_requisito_curso_id,
+                    Inscricao.usuario_id == uid,
+                    Inscricao.status == "concluido",
+                )
+            )
+            if not concluiu:
+                resultado.recusados.append(
+                    AtribuicaoRecusado(usuario_id=uid, motivo="pre_requisito_pendente")
+                )
+                continue
+        try:
+            stmt = (
+                pg_insert(Inscricao)
+                .values(usuario_id=uid, curso_id=curso_id)
+                .on_conflict_do_nothing()
+            )
+            res = await db.execute(stmt)
+            if res.rowcount:
+                resultado.inscritos.append(uid)
+            else:
+                resultado.ja_inscritos.append(uid)
+        except IntegrityError:
+            resultado.ja_inscritos.append(uid)
+
+    await db.commit()
+
+    from app.services.auditoria import _serializar, registrar_auditoria
+
+    for uid in resultado.inscritos:
+        inscricao = (
+            await db.execute(
+                select(Inscricao).where(
+                    Inscricao.curso_id == curso_id, Inscricao.usuario_id == uid
+                )
+            )
+        ).scalar_one()
+        await registrar_auditoria(
+            db, tabela="inscricoes", registro_id=inscricao.id, acao="criar",
+            dados_novos=_serializar(inscricao), usuario_id=current_user.id, request=request,
+        )
+    if resultado.inscritos:
+        await db.commit()
+
+    return resultado
+
+
 # --- Progresso ---
 
 
@@ -1091,6 +1213,7 @@ async def consumo_curso(
                         {
                             "id": c.id,
                             "tipo_midia": c.tipo_midia,
+                            "mime_type": c.mime_type,
                             "titulo": c.titulo,
                             "disponivel": c.disponivel,
                             "url_arquivo": resolve_file_url(c.url_arquivo) if c.disponivel else None,

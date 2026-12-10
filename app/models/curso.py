@@ -43,6 +43,8 @@ class Curso(Base):
     carga_horaria: Mapped[int | None] = mapped_column(Integer)
     pre_requisito_curso_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("lms.cursos.id"))
     publicado: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Issue #111 (#136): controle da gestao; o participante nao ve o selo.
+    obrigatorio: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     instrutor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("lms.usuarios.id"))
     criado_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     atualizado_em: Mapped[datetime] = mapped_column(
